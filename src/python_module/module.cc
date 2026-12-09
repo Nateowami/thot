@@ -125,6 +125,40 @@ AlignmentModel* createAlignmentModel(AlignmentModelType type)
   return nullptr;
 }
 
+// Binds the per-word lookups of Aligner and AlignmentModel on a concrete model class.
+//
+// For a method bound on a base class, pybind11 converts `self` by searching the
+// class hierarchy, which for these virtually inherited classes takes microseconds,
+// far longer than the lookup. Bound on the object's own class, the same method
+// converts `self` directly. These bindings hide the inherited ones.
+template <class Model, class... Options>
+py::class_<Model, Options...>& defWordLookups(py::class_<Model, Options...>& cls)
+{
+  return cls
+      .def(
+          "get_src_word_index", [](Model& model, const std::string& word) { return model.stringToSrcWordIndex(word); },
+          py::arg("word"))
+      .def(
+          "get_trg_word_index", [](Model& model, const std::string& word) { return model.stringToTrgWordIndex(word); },
+          py::arg("word"))
+      .def_property_readonly("src_vocab_size", [](Model& model) { return model.getSrcVocabSize(); })
+      .def(
+          "get_src_word", [](Model& model, WordIndex w) { return model.wordIndexToSrcString(w); },
+          py::arg("word_index"))
+      .def_property_readonly("trg_vocab_size", [](Model& model) { return model.getTrgVocabSize(); })
+      .def(
+          "get_trg_word", [](Model& model, WordIndex w) { return model.wordIndexToTrgString(w); },
+          py::arg("word_index"))
+      .def(
+          "translation_prob",
+          [](Model& model, WordIndex s, WordIndex t) { return (double)model.translationProb(s, t); },
+          py::arg("src_word_index"), py::arg("trg_word_index"))
+      .def(
+          "translation_log_prob",
+          [](Model& model, WordIndex s, WordIndex t) { return (double)model.translationLogProb(s, t); },
+          py::arg("src_word_index"), py::arg("trg_word_index"));
+}
+
 TranslationData translate(multi_stack_decoder_rec<PhrLocalSwLiTm>& decoder, const std::string& sentence)
 {
   PhrLocalSwLiTm::Hypothesis hyp = decoder.translate(sentence);
@@ -471,15 +505,17 @@ PYBIND11_MODULE(thot, m)
           py::arg("sentence_pair_range"))
       .def("end_incr_training", &IncrAlignmentModel::endIncrTraining);
 
-  py::class_<Ibm1AlignmentModel, AlignmentModel, std::shared_ptr<Ibm1AlignmentModel>>(alignment, "Ibm1AlignmentModel")
-      .def(py::init());
+  py::class_<Ibm1AlignmentModel, AlignmentModel, std::shared_ptr<Ibm1AlignmentModel>> ibm1(alignment,
+                                                                                           "Ibm1AlignmentModel");
+  defWordLookups(ibm1).def(py::init());
 
-  py::class_<IncrIbm1AlignmentModel, Ibm1AlignmentModel, IncrAlignmentModel, std::shared_ptr<IncrIbm1AlignmentModel>>(
-      alignment, "IncrIbm1AlignmentModel")
-      .def(py::init());
+  py::class_<IncrIbm1AlignmentModel, Ibm1AlignmentModel, IncrAlignmentModel, std::shared_ptr<IncrIbm1AlignmentModel>>
+      incrIbm1(alignment, "IncrIbm1AlignmentModel");
+  defWordLookups(incrIbm1).def(py::init());
 
-  py::class_<Ibm2AlignmentModel, Ibm1AlignmentModel, std::shared_ptr<Ibm2AlignmentModel>>(alignment,
-                                                                                          "Ibm2AlignmentModel")
+  py::class_<Ibm2AlignmentModel, Ibm1AlignmentModel, std::shared_ptr<Ibm2AlignmentModel>> ibm2(alignment,
+                                                                                               "Ibm2AlignmentModel");
+  defWordLookups(ibm2)
       .def(py::init())
       .def(py::init<Ibm1AlignmentModel&>(), py::arg("model"))
       .def_property("compact_alignment_table", &Ibm2AlignmentModel::getCompactAlignmentTable,
@@ -497,11 +533,13 @@ PYBIND11_MODULE(thot, m)
           },
           py::arg("j"), py::arg("src_length"), py::arg("trg_length"), py::arg("i"));
 
-  py::class_<IncrIbm2AlignmentModel, Ibm2AlignmentModel, IncrAlignmentModel, std::shared_ptr<IncrIbm2AlignmentModel>>(
-      alignment, "IncrIbm2AlignmentModel")
-      .def(py::init());
+  py::class_<IncrIbm2AlignmentModel, Ibm2AlignmentModel, IncrAlignmentModel, std::shared_ptr<IncrIbm2AlignmentModel>>
+      incrIbm2(alignment, "IncrIbm2AlignmentModel");
+  defWordLookups(incrIbm2).def(py::init());
 
-  py::class_<HmmAlignmentModel, Ibm2AlignmentModel, std::shared_ptr<HmmAlignmentModel>>(alignment, "HmmAlignmentModel")
+  py::class_<HmmAlignmentModel, Ibm2AlignmentModel, std::shared_ptr<HmmAlignmentModel>> hmm(alignment,
+                                                                                            "HmmAlignmentModel");
+  defWordLookups(hmm)
       .def(py::init())
       .def(py::init<Ibm1AlignmentModel&>(), py::arg("model"))
       .def_property(
@@ -524,12 +562,13 @@ PYBIND11_MODULE(thot, m)
           },
           py::arg("prev_i"), py::arg("src_length"), py::arg("i"));
 
-  py::class_<IncrHmmAlignmentModel, HmmAlignmentModel, IncrAlignmentModel, std::shared_ptr<IncrHmmAlignmentModel>>(
-      alignment, "IncrHmmAlignmentModel")
-      .def(py::init());
+  py::class_<IncrHmmAlignmentModel, HmmAlignmentModel, IncrAlignmentModel, std::shared_ptr<IncrHmmAlignmentModel>>
+      incrHmm(alignment, "IncrHmmAlignmentModel");
+  defWordLookups(incrHmm).def(py::init());
 
-  py::class_<FastAlignModel, IncrAlignmentModel, std::shared_ptr<FastAlignModel>>(alignment, "FastAlignModel",
-                                                                                  py::multiple_inheritance())
+  py::class_<FastAlignModel, IncrAlignmentModel, std::shared_ptr<FastAlignModel>> fastAlign(alignment, "FastAlignModel",
+                                                                                            py::multiple_inheritance());
+  defWordLookups(fastAlign)
       .def(py::init())
       .def_property(
           "fast_align_p0", [](FastAlignModel& model) { return double{model.getFastAlignP0()}; },
@@ -547,8 +586,9 @@ PYBIND11_MODULE(thot, m)
           },
           py::arg("j"), py::arg("src_length"), py::arg("trg_length"), py::arg("i"));
 
-  py::class_<EflomalAlignmentModel, AlignmentModel, std::shared_ptr<EflomalAlignmentModel>>(
-      alignment, "EflomalAlignmentModel", py::multiple_inheritance())
+  py::class_<EflomalAlignmentModel, AlignmentModel, std::shared_ptr<EflomalAlignmentModel>> eflomal(
+      alignment, "EflomalAlignmentModel", py::multiple_inheritance());
+  defWordLookups(eflomal)
       .def(py::init())
       .def_property("seed", &EflomalAlignmentModel::getSeed, &EflomalAlignmentModel::setSeed)
       .def_property("num_samplers", &EflomalAlignmentModel::getNumSamplers, &EflomalAlignmentModel::setNumSamplers)
@@ -607,8 +647,9 @@ PYBIND11_MODULE(thot, m)
           },
           py::arg("prev_i"), py::arg("src_length"), py::arg("i"));
 
-  py::class_<Ibm3AlignmentModel, Ibm2AlignmentModel, std::shared_ptr<Ibm3AlignmentModel>>(alignment,
-                                                                                          "Ibm3AlignmentModel")
+  py::class_<Ibm3AlignmentModel, Ibm2AlignmentModel, std::shared_ptr<Ibm3AlignmentModel>> ibm3(alignment,
+                                                                                               "Ibm3AlignmentModel");
+  defWordLookups(ibm3)
       .def(py::init())
       .def(py::init<Ibm2AlignmentModel&>(), py::arg("model"))
       .def(py::init<HmmAlignmentModel&>(), py::arg("model"))
@@ -638,8 +679,9 @@ PYBIND11_MODULE(thot, m)
           },
           py::arg("src_word_index"), py::arg("fertility"));
 
-  py::class_<Ibm4AlignmentModel, Ibm3AlignmentModel, std::shared_ptr<Ibm4AlignmentModel>>(alignment,
-                                                                                          "Ibm4AlignmentModel")
+  py::class_<Ibm4AlignmentModel, Ibm3AlignmentModel, std::shared_ptr<Ibm4AlignmentModel>> ibm4(alignment,
+                                                                                               "Ibm4AlignmentModel");
+  defWordLookups(ibm4)
       .def(py::init())
       .def(py::init<HmmAlignmentModel&>(), py::arg("model"))
       .def(py::init<Ibm3AlignmentModel&>(), py::arg("model"))
