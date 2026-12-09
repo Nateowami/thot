@@ -266,7 +266,9 @@ unsigned int EflomalAlignmentModel::startTraining(int /*verbosity*/)
   }
 
   size_t srcVocabSize = getSrcVocabSize();
+  size_t trgVocabSize = getTrgVocabSize();
   size_t buckets = size_t{2} * jumpWindow + 1;
+  size_t fertStride = (size_t)MaxFertility + 1;
 
   chains.resize((size_t)numSamplers);
   for (int s = 0; s < numSamplers; ++s)
@@ -274,15 +276,16 @@ unsigned int EflomalAlignmentModel::startTraining(int /*verbosity*/)
     SamplerChain& chain = chains[(size_t)s];
     chain.chainSeed = seed + (unsigned int)s * 2654435761u;
     chain.rng.seed(chain.chainSeed);
-    chain.lexCounts.assign(srcVocabSize, {});
+    chain.lexCounts.assign(trgVocabSize, {});
     chain.lexCountSum.assign(srcVocabSize, 0);
+    chain.lexDenomInv.assign(srcVocabSize, 0);
     chain.jumpCounts.assign(buckets, 0);
     chain.jumpCountSum = 0;
-    chain.fertCounts.assign(srcVocabSize, vector<double>(MaxFertility + 1, 0));
+    chain.fertCounts.assign(srcVocabSize * fertStride, 0);
     chain.fertCountSum.assign(srcVocabSize, 0);
     chain.fertRatioSampled.clear();
     chain.lexPriorMass = chain.jumpPriorMass = chain.fertPriorMass = 0;
-    chain.accumLexCounts.assign(srcVocabSize, {});
+    chain.accumLexCounts.assign(trgVocabSize, {});
     chain.accumLexCountSum.assign(srcVocabSize, 0);
     chain.accumulated = false;
     chain.lexTable = make_shared<MemoryLexTable>();
@@ -351,7 +354,7 @@ void EflomalAlignmentModel::initializeChain(SamplerChain& chain)
       chain.alig[n][j - 1] = i;
       WordIndex e = nsrc[i];
       WordIndex f = trg[j - 1];
-      chain.lexCounts[e][f] += 1;
+      chain.lexCounts[f][e] += 1;
       chain.lexCountSum[e] += 1;
     }
   }
@@ -402,21 +405,22 @@ void EflomalAlignmentModel::computeJumpCounts(SamplerChain& chain)
 
 void EflomalAlignmentModel::computeFertilityCounts(SamplerChain& chain)
 {
-  for (auto& row : chain.fertCounts)
-    fill(row.begin(), row.end(), 0.0);
+  fill(chain.fertCounts.begin(), chain.fertCounts.end(), 0.0);
   fill(chain.fertCountSum.begin(), chain.fertCountSum.end(), 0.0);
 
+  const size_t fertStride = (size_t)MaxFertility + 1;
+  vector<int>& phi = chain.phi;
   for (size_t n = 0; n < corpusSrc.size(); ++n)
   {
     const vector<WordIndex>& nsrc = corpusSrc[n];
     PositionIndex slen = (PositionIndex)nsrc.size() - 1;
-    vector<int> phi(slen + 1, 0);
+    phi.assign(slen + 1, 0);
     for (PositionIndex j = 1; j <= (PositionIndex)corpusTrg[n].size(); ++j)
       phi[chain.alig[n][j - 1]]++;
     for (PositionIndex i = 1; i <= slen; ++i)
     {
       WordIndex e = nsrc[i];
-      chain.fertCounts[e][std::min(phi[i], (int)MaxFertility)] += 1;
+      chain.fertCounts[e * fertStride + std::min(phi[i], (int)MaxFertility)] += 1;
       chain.fertCountSum[e] += 1;
     }
   }
@@ -425,24 +429,27 @@ void EflomalAlignmentModel::computeFertilityCounts(SamplerChain& chain)
 void EflomalAlignmentModel::sampleFertilityRatios(SamplerChain& chain)
 {
   size_t srcVocabSize = getSrcVocabSize();
-  chain.fertRatioSampled.assign(srcVocabSize, vector<double>(MaxFertility + 1, 1.0));
+  const size_t fertStride = (size_t)MaxFertility + 1;
+  chain.fertRatioSampled.assign(srcVocabSize * fertStride, 1.0);
   vector<double> draw(MaxFertility + 1);
   for (WordIndex s = 0; s < (WordIndex)srcVocabSize; ++s)
   {
     if (chain.fertCountSum[s] <= 0)
       continue;
+    const double* counts = &chain.fertCounts[s * fertStride];
+    double* ratio = &chain.fertRatioSampled[s * fertStride];
     // Draw an unnormalized categorical fertility distribution from the Dirichlet
     // posterior alpha[phi] = FERT_ALPHA + count(s, phi) via gamma variates.
     for (PositionIndex phi = 0; phi <= MaxFertility; ++phi)
     {
-      std::gamma_distribution<double> gamma(alphaFertility + chain.fertCounts[s][phi], 1.0);
+      std::gamma_distribution<double> gamma(alphaFertility + counts[phi], 1.0);
       draw[phi] = gamma(chain.rng);
     }
     // Store the ratio P(phi)/P(phi-1); reaching the capped maximum fertility is
     // made very unlikely.
-    chain.fertRatioSampled[s][MaxFertility] = 1e-10;
+    ratio[MaxFertility] = 1e-10;
     for (PositionIndex phi = MaxFertility - 1; phi >= 1; --phi)
-      chain.fertRatioSampled[s][phi] = draw[phi - 1] > 0 ? draw[phi] / draw[phi - 1] : 0.0;
+      ratio[phi] = draw[phi - 1] > 0 ? draw[phi] / draw[phi - 1] : 0.0;
   }
 }
 
@@ -483,67 +490,92 @@ void EflomalAlignmentModel::sampleSweep(SamplerChain& chain, Stage stage, bool a
   // non-positive sampling weight.
   constexpr double kMinJumpWeight = 1e-9;
 
+  // Locals, because the loops below store through double* and float*, which the
+  // compiler must assume can alias any member.
+  const bool lexNorm = eflomalLexNorm;
+  const double aLex = alphaLex;
+  const double aJump = alphaJump;
+  const double nullPrior = p0;
+  const double lexPriorMass = chain.lexPriorMass;
+  const double jumpPriorMass = chain.jumpPriorMass;
+  const int window = jumpWindow;
+  const size_t fertStride = (size_t)MaxFertility + 1;
+  const int maxFert = (int)MaxFertility;
+  LexCountMap* const lexCounts = chain.lexCounts.data();
+  double* const lexCountSum = chain.lexCountSum.data();
+  double* const jumpCounts = chain.jumpCounts.data();
+  const double* const fertRatio = chain.fertRatioSampled.data();
+
   // Fully collapsed Gibbs: the lexical AND jump counts are updated per token within
   // the sweep, so every token is resampled against the current state of all tokens
   // already resampled this sweep.
-  vector<float> lexDenomInv(chain.lexCountSum.size());
+  chain.lexDenomInv.resize(chain.lexCountSum.size());
+  float* const lexDenomInv = chain.lexDenomInv.data();
   auto recomputeInv = [&](WordIndex e) {
-    double d = eflomalLexNorm ? std::max(chain.lexCountSum[e], 1.0) : chain.lexCountSum[e] + chain.lexPriorMass;
+    double d = lexNorm ? std::max(lexCountSum[e], 1.0) : lexCountSum[e] + lexPriorMass;
     lexDenomInv[e] = (float)(1.0 / d);
   };
-  for (size_t e = 0; e < lexDenomInv.size(); ++e)
+  for (size_t e = 0; e < chain.lexDenomInv.size(); ++e)
     recomputeInv((WordIndex)e);
 
-  vector<double> weights;
-  vector<int> aaRight;
+  auto bucket = [window](int offset) { return std::max(-window, std::min(window, offset)) + window; };
 
   for (size_t n = 0; n < corpusSrc.size(); ++n)
   {
-    const vector<WordIndex>& nsrc = corpusSrc[n];
-    const vector<WordIndex>& trg = corpusTrg[n];
-    PositionIndex slen = (PositionIndex)nsrc.size() - 1;
-    PositionIndex tlen = (PositionIndex)trg.size();
+    const WordIndex* const nsrc = corpusSrc[n].data();
+    const WordIndex* const trg = corpusTrg[n].data();
+    PositionIndex* const alig = chain.alig[n].data();
+    const PositionIndex slen = (PositionIndex)corpusSrc[n].size() - 1;
+    const PositionIndex tlen = (PositionIndex)corpusTrg[n].size();
 
-    vector<int> phi;
+    if (chain.weights.size() < (size_t)slen + 1)
+      chain.weights.resize((size_t)slen + 1);
+    double* const weights = chain.weights.data();
+
+    int* phi = nullptr;
     if (stage == FertilityStage)
     {
-      phi.assign(slen + 1, 0);
-      for (PositionIndex j = 1; j <= tlen; ++j)
-        phi[chain.alig[n][j - 1]]++;
+      chain.phi.assign(slen + 1, 0);
+      phi = chain.phi.data();
+      for (PositionIndex j = 0; j < tlen; ++j)
+        phi[alig[j]]++;
     }
 
-    aaRight.assign(tlen, (int)slen);
+    int* aaRight = nullptr;
     if (stage != Ibm1Stage)
     {
+      chain.aaRight.resize(tlen);
+      aaRight = chain.aaRight.data();
       int aa = (int)slen;
       for (PositionIndex j = tlen; j >= 1; --j)
       {
         aaRight[j - 1] = aa;
-        if (chain.alig[n][j - 1] > 0)
-          aa = (int)chain.alig[n][j - 1] - 1;
+        if (alig[j - 1] > 0)
+          aa = (int)alig[j - 1] - 1;
       }
     }
 
-    weights.assign(slen + 1, 0.0);
+    // Jump offsets of a non-NULL candidate lie in [-(slen-1), slen], so unless the
+    // sentence is longer than the window they index the jump table directly.
+    const bool jumpsInWindow = (int)slen <= window;
+    const double ibm1Prior = (1.0 - nullPrior) / slen;
     int aaLeft = -1;
 
-    for (PositionIndex j = 1; j <= tlen; ++j)
+    for (PositionIndex j = 0; j < tlen; ++j)
     {
-      WordIndex f = trg[j - 1];
-      PositionIndex iOld = chain.alig[n][j - 1];
-      WordIndex eOld = nsrc[iOld];
-      int aR = aaRight[j - 1];
+      const WordIndex f = trg[j];
+      const PositionIndex iOld = alig[j];
+      const WordIndex eOld = nsrc[iOld];
+      const int aR = stage != Ibm1Stage ? aaRight[j] : 0;
+      LexCountMap& fm = lexCounts[f];
 
-      // Remove the current token's lexical contribution (collapsed Gibbs).
-      auto itOld = chain.lexCounts[eOld].find(f);
-      if (itOld != chain.lexCounts[eOld].end())
-      {
-        // tsl::robin_map requires value() (not ->second) to mutate the mapped value.
-        itOld.value() -= 1;
-        if (itOld.value() <= 0)
-          chain.lexCounts[eOld].erase(itOld);
-      }
-      chain.lexCountSum[eOld] -= 1;
+      // Remove the current token's lexical contribution (collapsed Gibbs). An entry
+      // that drops to zero stays until the token is known to have moved to another
+      // source word. Most tokens keep their link, and a zero reads as no count.
+      LexCountMap::Slot* const slotOld = fm.find(eOld);
+      if (slotOld != nullptr)
+        slotOld->value -= 1;
+      lexCountSum[eOld] -= 1;
       recomputeInv(eOld);
       if (stage == FertilityStage)
         phi[iOld]--;
@@ -555,63 +587,120 @@ void EflomalAlignmentModel::sampleSweep(SamplerChain& chain, Stage stage, bool a
       {
         if (iOld == 0)
         {
-          chain.jumpCounts[jumpBucket(aR - aaLeft)] -= 1;
+          jumpCounts[bucket(aR - aaLeft)] -= 1;
           chain.jumpCountSum -= 1;
         }
         else
         {
-          int p0 = (int)iOld - 1;
-          chain.jumpCounts[jumpBucket(p0 - aaLeft)] -= 1;
-          chain.jumpCounts[jumpBucket(aR - p0)] -= 1;
+          int pos0 = (int)iOld - 1;
+          jumpCounts[bucket(pos0 - aaLeft)] -= 1;
+          jumpCounts[bucket(aR - pos0)] -= 1;
           chain.jumpCountSum -= 2;
         }
       }
 
-      // Jump normalizer Z (live). A non-NULL candidate has two jump factors (each
-      // divided by Z) and NULL has one; rather than divide every candidate, the
-      // weights are scaled by Z^2 (a positive constant that cancels in the
-      // categorical normalization), so non-NULL keeps the raw count products and
-      // NULL is multiplied by Z. Avoids a per-candidate division.
-      double Z = chain.jumpCountSum + chain.jumpPriorMass;
-
-      double total = 0.0;
-      for (PositionIndex i = 0; i <= slen; ++i)
+      // Lexical factor (count + alpha) / denominator for every candidate.
+      if (!fm.hasSlots())
       {
-        WordIndex e = nsrc[i];
-        double count = 0;
-        auto it = chain.lexCounts[e].find(f);
-        if (it != chain.lexCounts[e].end())
-          count = it->second;
-        double w = (count + alphaLex) * lexDenomInv[e];
-        if (stage == Ibm1Stage)
+        for (PositionIndex i = 0; i <= slen; ++i)
+          weights[i] = aLex * lexDenomInv[nsrc[i]];
+      }
+      else
+      {
+        for (PositionIndex i = 0; i <= slen; ++i)
         {
-          w *= i == 0 ? p0 : (1.0 - p0) / slen;
+          const WordIndex e = nsrc[i];
+          const double count = fm.countOf(e);
+          weights[i] = (count + aLex) * lexDenomInv[e];
         }
-        else if (i == 0)
+      }
+
+      // Alignment factor, by stage. Each weight is replaced by the running total, so
+      // the draw below scans a cumulative distribution without summing again.
+      double total = 0.0;
+      if (stage == Ibm1Stage)
+      {
+        total += weights[0] * nullPrior;
+        weights[0] = total;
+        for (PositionIndex i = 1; i <= slen; ++i)
         {
-          // NULL: the two non-NULL neighbours connect directly (skip jump).
-          double js = std::max(chain.jumpCounts[jumpBucket(aR - aaLeft)] + alphaJump, kMinJumpWeight);
-          w *= p0 * js * Z;
+          total += weights[i] * ibm1Prior;
+          weights[i] = total;
+        }
+      }
+      else
+      {
+        // Jump normalizer Z (live). A non-NULL candidate has two jump factors (each
+        // divided by Z) and NULL has one; rather than divide every candidate, the
+        // weights are scaled by Z^2 (a positive constant that cancels in the
+        // categorical normalization), so non-NULL keeps the raw count products and
+        // NULL is multiplied by Z. Avoids a per-candidate division.
+        const double Z = chain.jumpCountSum + jumpPriorMass;
+
+        // NULL: the two non-NULL neighbours connect directly (skip jump).
+        const double js = std::max(jumpCounts[bucket(aR - aaLeft)] + aJump, kMinJumpWeight);
+        total += weights[0] * (nullPrior * js * Z);
+        weights[0] = total;
+
+        if (jumpsInWindow)
+        {
+          // in[i] = count of the jump aaLeft -> i-1, out[-i] = count of i-1 -> aR.
+          const double* const in = jumpCounts + (window - 1 - aaLeft);
+          const double* const out = jumpCounts + (window + 1 + aR);
+          if (stage == FertilityStage)
+          {
+            for (PositionIndex i = 1; i <= slen; ++i)
+            {
+              const double j1 = std::max(in[i] + aJump, kMinJumpWeight);
+              const double j2 = std::max(out[-(std::ptrdiff_t)i] + aJump, kMinJumpWeight);
+              double w = weights[i] * (j1 * j2);
+              w *= fertRatio[nsrc[i] * fertStride + std::min(phi[i] + 1, maxFert)];
+              total += w;
+              weights[i] = total;
+            }
+          }
+          else
+          {
+            for (PositionIndex i = 1; i <= slen; ++i)
+            {
+              const double j1 = std::max(in[i] + aJump, kMinJumpWeight);
+              const double j2 = std::max(out[-(std::ptrdiff_t)i] + aJump, kMinJumpWeight);
+              total += weights[i] * (j1 * j2);
+              weights[i] = total;
+            }
+          }
         }
         else
         {
-          int pos0 = (int)i - 1;
-          double j1 = std::max(chain.jumpCounts[jumpBucket(pos0 - aaLeft)] + alphaJump, kMinJumpWeight);
-          double j2 = std::max(chain.jumpCounts[jumpBucket(aR - pos0)] + alphaJump, kMinJumpWeight);
-          w *= j1 * j2;
-          if (stage == FertilityStage)
-            w *= chain.fertRatioSampled[e][std::min((PositionIndex)(phi[i] + 1), MaxFertility)];
+          for (PositionIndex i = 1; i <= slen; ++i)
+          {
+            const int pos0 = (int)i - 1;
+            const double j1 = std::max(jumpCounts[bucket(pos0 - aaLeft)] + aJump, kMinJumpWeight);
+            const double j2 = std::max(jumpCounts[bucket(aR - pos0)] + aJump, kMinJumpWeight);
+            double w = weights[i] * (j1 * j2);
+            if (stage == FertilityStage)
+              w *= fertRatio[nsrc[i] * fertStride + std::min(phi[i] + 1, maxFert)];
+            total += w;
+            weights[i] = total;
+          }
         }
-        weights[i] = w;
-        total += w;
       }
 
-      PositionIndex iNew = SamplingUtils::sampleCategorical(weights, total, chain.rng);
+      const PositionIndex iNew = SamplingUtils::sampleCumulative(weights, slen + 1, total, chain.rng);
 
-      chain.alig[n][j - 1] = iNew;
-      WordIndex eNew = nsrc[iNew];
-      chain.lexCounts[eNew][f] += 1;
-      chain.lexCountSum[eNew] += 1;
+      alig[j] = iNew;
+      const WordIndex eNew = nsrc[iNew];
+      if (slotOld != nullptr && eNew == eOld)
+      {
+        slotOld->value += 1;
+      }
+      else
+      {
+        if (slotOld != nullptr && slotOld->value <= 0)
+          fm.erase(slotOld);
+        fm[eNew] += 1;
+      }
+      lexCountSum[eNew] += 1;
       recomputeInv(eNew);
       if (stage == FertilityStage)
         phi[iNew]++;
@@ -621,21 +710,21 @@ void EflomalAlignmentModel::sampleSweep(SamplerChain& chain, Stage stage, bool a
       {
         if (iNew == 0)
         {
-          chain.jumpCounts[jumpBucket(aR - aaLeft)] += 1;
+          jumpCounts[bucket(aR - aaLeft)] += 1;
           chain.jumpCountSum += 1;
         }
         else
         {
-          int p0 = (int)iNew - 1;
-          chain.jumpCounts[jumpBucket(p0 - aaLeft)] += 1;
-          chain.jumpCounts[jumpBucket(aR - p0)] += 1;
+          int pos0 = (int)iNew - 1;
+          jumpCounts[bucket(pos0 - aaLeft)] += 1;
+          jumpCounts[bucket(aR - pos0)] += 1;
           chain.jumpCountSum += 2;
         }
       }
 
       if (accumulate)
       {
-        chain.accumLexCounts[eNew][f] += 1;
+        chain.accumLexCounts[f][eNew] += 1;
         chain.accumLexCountSum[eNew] += 1;
       }
 
@@ -706,21 +795,32 @@ void EflomalAlignmentModel::normalizeChain(SamplerChain& chain)
   computeFertilityCounts(chain);
   const vector<double>& jumps = chain.jumpCounts;
   double jumpSum = chain.jumpCountSum;
-  const vector<vector<double>>& fert = chain.fertCounts;
+  const vector<double>& fert = chain.fertCounts;
   const vector<double>& fertSum = chain.fertCountSum;
+  const size_t fertStride = (size_t)MaxFertility + 1;
 
   double trgVocabSize = (double)getTrgVocabSize();
 
-  // Lexical table p(t|s).
+  // Lexical table p(t|s). Walking the counts in target order appends to each
+  // source word's numerator row, which is sorted by target word.
   chain.lexTable->clear();
-  for (WordIndex s = 0; s < (WordIndex)lex.size(); ++s)
+  vector<char> hasTranslations(lexSum.size(), 0);
+  for (WordIndex t = 0; t < (WordIndex)lex.size(); ++t)
   {
-    if (lex[s].empty())
+    lex[t].forEach([&](WordIndex s, float count) {
+      // A count is left at zero only transiently inside a sweep, never between sweeps.
+      if (count <= 0)
+        return;
+      hasTranslations[s] = 1;
+      chain.lexTable->setNumerator(s, t, (float)log(count + alphaLex));
+    });
+  }
+  for (WordIndex s = 0; s < (WordIndex)lexSum.size(); ++s)
+  {
+    if (!hasTranslations[s])
       continue;
     double denom = lexSum[s] + alphaLex * trgVocabSize;
     chain.lexTable->setDenominator(s, (float)log(denom));
-    for (const auto& entry : lex[s])
-      chain.lexTable->setNumerator(s, entry.first, (float)log(entry.second + alphaLex));
   }
 
   // Jump table p(delta).
@@ -729,14 +829,14 @@ void EflomalAlignmentModel::normalizeChain(SamplerChain& chain)
   // Fertility table p(phi|s).
   chain.fertilityTable->clear();
   double fertNorm = alphaFertility * (double)(MaxFertility + 1);
-  for (WordIndex s = 0; s < (WordIndex)fert.size(); ++s)
+  for (WordIndex s = 0; s < (WordIndex)fertSum.size(); ++s)
   {
     if (fertSum[s] <= 0)
       continue;
     double denom = fertSum[s] + fertNorm;
     chain.fertilityTable->setDenominator(s, (float)log(denom));
     for (PositionIndex phi = 0; phi <= MaxFertility; ++phi)
-      chain.fertilityTable->setNumerator(s, phi, (float)log(fert[s][phi] + alphaFertility));
+      chain.fertilityTable->setNumerator(s, phi, (float)log(fert[s * fertStride + phi] + alphaFertility));
   }
 }
 
@@ -1312,6 +1412,10 @@ void EflomalAlignmentModel::clearTempVars()
     chain.alig.clear();
     chain.lexCounts.clear();
     chain.lexCountSum.clear();
+    chain.lexDenomInv.clear();
+    chain.weights.clear();
+    chain.aaRight.clear();
+    chain.phi.clear();
     chain.jumpCounts.clear();
     chain.jumpCountSum = 0;
     chain.fertCounts.clear();

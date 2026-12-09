@@ -1,11 +1,10 @@
 #pragma once
 
 #include "sw_models/AlignmentModelBase.h"
+#include "sw_models/EflomalCountMap.h"
 #include "sw_models/EflomalJumpTable.h"
 #include "sw_models/FertilityTable.h"
 #include "sw_models/MemoryLexTable.h"
-
-#include <tsl/robin_map.h>
 
 #include <cmath>
 #include <cstdint>
@@ -139,24 +138,7 @@ private:
     FertilityStage = 2
   };
 
-  // Finalizer-style integer mixer (two multiplies + three xorshifts) for the
-  // lexical count maps: robin_map uses power-of-two buckets and keys off the low
-  // hash bits, so it needs strong avalanche there, which std::hash for integers
-  // does not reliably provide.
-  struct WordIndexHash
-  {
-    std::size_t operator()(WordIndex x) const noexcept
-    {
-      std::uint32_t h = static_cast<std::uint32_t>(x);
-      h ^= h >> 16;
-      h *= 0x7feb352du;
-      h ^= h >> 15;
-      h *= 0x846ca68bu;
-      h ^= h >> 16;
-      return h;
-    }
-  };
-  using LexCountMap = tsl::robin_map<WordIndex, float, WordIndexHash>;
+  using LexCountMap = EflomalCountMap;
 
   // Per-chain Gibbs sampler state. N chains train in parallel; each has its own
   // RNG, alignment, count tables and trained parameter tables. Decode sums
@@ -170,20 +152,26 @@ private:
     std::vector<std::vector<PositionIndex>> alig;
 
     // Running lexical counts (collapsed sampler: decremented before sampling,
-    // incremented after, per target token). Open-addressing map with float values
-    // (contiguous, no per-node pointer chase): counts are integer-valued (+/-1) and
+    // incremented after, per target token). Counts are integer-valued (+/-1) and
     // bounded under 2^24, so float holds them exactly. The running sums stay double
     // (they can exceed float's exact-int range and are not read per candidate).
+    //
+    // lexCounts[t][s] is the number of tokens of target word t linked to source
+    // word s. Resampling a token reads the count of every candidate source word for
+    // its target word, so indexing by target word keeps those reads in one map.
     std::vector<LexCountMap> lexCounts;
-    std::vector<double> lexCountSum;
+    std::vector<double> lexCountSum; // [s]
+    // 1 / lexical denominator per source word, kept in step with lexCountSum.
+    std::vector<float> lexDenomInv;
 
     // Jump counts: seeded per sweep by computeJumpCounts, then updated per token
     // during the collapsed sweep. Fertility counts: recomputed per sweep.
     std::vector<double> jumpCounts;
     double jumpCountSum = 0;
-    std::vector<std::vector<double>> fertCounts; // [s][phi]
+    // Row-major, indexed [s * (MaxFertility + 1) + phi].
+    std::vector<double> fertCounts;
     std::vector<double> fertCountSum;
-    std::vector<std::vector<double>> fertRatioSampled; // [s][phi] = sampled P(phi)/P(phi-1)
+    std::vector<double> fertRatioSampled; // sampled P(phi)/P(phi-1)
 
     // Dirichlet prior masses (alpha * support size). Constant within a sweep;
     // cached here to avoid recomputation in the per-candidate inner loop.
@@ -192,10 +180,16 @@ private:
     double fertPriorMass = 0;
 
     // Lexical counts accumulated over final-stage sweeps (variance reduction);
-    // jump and fertility tables are read off the final alignment only.
+    // jump and fertility tables are read off the final alignment only. Same
+    // target-indexed layout as lexCounts.
     std::vector<LexCountMap> accumLexCounts;
-    std::vector<double> accumLexCountSum;
+    std::vector<double> accumLexCountSum; // [s]
     bool accumulated = false;
+
+    // Per-sentence scratch, kept here so a sweep does not allocate per sentence.
+    std::vector<double> weights;
+    std::vector<int> aaRight;
+    std::vector<int> phi;
 
     // Trained parameter tables, populated by normalizeChain in endTraining
     // and by load; they persist after clearTempVars.

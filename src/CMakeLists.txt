@@ -307,6 +307,7 @@ add_library(thot_lib OBJECT
     sw_models/EflomalAlignmentModel.cc
     sw_models/EflomalAlignmentModel.h
     sw_models/EflomalJumpTable.cc
+    sw_models/EflomalCountMap.h
     sw_models/EflomalJumpTable.h
     sw_models/FastAlignModel.cc
     sw_models/FastAlignModel.h
@@ -375,7 +376,6 @@ target_link_libraries(thot_lib PUBLIC
     OpenMP::OpenMP_CXX
     ${GMP_LIBRARIES}
     yaml-cpp
-    tsl::robin_map
 )
 
 if(BUILD_PYTHON_MODULE)

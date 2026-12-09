@@ -41,8 +41,7 @@ inline PositionIndex sampleCategorical(const std::vector<double>& weights, doubl
 // is cumulative[n-1]. This is the form the Eflomal sampler builds its conditional
 // in, so sampling needs no separate normalization pass. Same portability note as
 // sampleCategorical applies: cross-platform bit-identity is not required.
-inline PositionIndex sampleCumulative(const std::vector<double>& cumulative, double total, std::mt19937_64& engine,
-                                      PositionIndex n)
+inline PositionIndex sampleCumulative(const double* cumulative, PositionIndex n, double total, std::mt19937_64& engine)
 {
   if (total <= 0.0)
     return 0;
@@ -54,6 +53,12 @@ inline PositionIndex sampleCumulative(const std::vector<double>& cumulative, dou
       return i;
   }
   return n - 1;
+}
+
+inline PositionIndex sampleCumulative(const std::vector<double>& cumulative, double total, std::mt19937_64& engine,
+                                      PositionIndex n)
+{
+  return sampleCumulative(cumulative.data(), n, total, engine);
 }
 
 // Returns the index of the largest weight, breaking ties towards the lowest

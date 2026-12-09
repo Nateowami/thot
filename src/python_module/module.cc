@@ -377,9 +377,14 @@ PYBIND11_MODULE(thot, m)
           },
           py::arg("n"))
       .def_property_readonly("max_sentence_length", &AlignmentModel::getMaxSentenceLength)
-      .def("start_training", [](AlignmentModel& model) { return model.startTraining(); })
-      .def("train", [](AlignmentModel& model) { model.train(); })
-      .def("end_training", &AlignmentModel::endTraining)
+      // Training only touches state owned by the model, so it releases the GIL and
+      // separate models can train on separate Python threads.
+      .def(
+          "start_training", [](AlignmentModel& model) { return model.startTraining(); },
+          py::call_guard<py::gil_scoped_release>())
+      .def(
+          "train", [](AlignmentModel& model) { model.train(); }, py::call_guard<py::gil_scoped_release>())
+      .def("end_training", &AlignmentModel::endTraining, py::call_guard<py::gil_scoped_release>())
       .def_property("emit_training_alignments", &AlignmentModel::getEmitTrainingAlignments,
                     &AlignmentModel::setEmitTrainingAlignments)
       .def_property_readonly("num_training_alignments", &AlignmentModel::numTrainingAlignments)
